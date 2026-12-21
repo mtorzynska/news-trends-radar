@@ -1,0 +1,88 @@
+x-app: &app
+  build: .
+  env_file:
+    - path: .env
+      required: false
+  environment:
+    BROKER_URL: redis://redis:6379/0
+    RESULT_BACKEND: redis://redis:6379/1
+    S3_ENDPOINT: storage:9000
+  depends_on:
+    redis:
+      condition: service_healthy
+    storage:
+      condition: service_healthy
+
+services:
+  redis:
+    image: redis:7-alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 20
+
+  # wspolny magazyn zgodny z S3 (RustFS; kod dziala tez z MinIO)
+  storage:
+    image: rustfs/rustfs:1.0.6
+    environment:
+      RUSTFS_ACCESS_KEY: ${S3_ACCESS_KEY:-rustfsadmin}
+      RUSTFS_SECRET_KEY: ${S3_SECRET_KEY:-rustfsadmin}
+      RUSTFS_ADDRESS: 0.0.0.0:9000
+      RUSTFS_CONSOLE_ADDRESS: 0.0.0.0:9001
+      RUSTFS_CONSOLE_ENABLE: "true"
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - storage-data:/data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:9000/health"]
+      interval: 5s
+      retries: 20
+
+  # pliki odslon: lacznie max 3 rownolegle pobrania (limit serwera zrzutow na IP)
+  worker-dumps:
+    <<: *app
+    command: celery -A ingest.celery_app worker -Q dumps -n dumps@%h --concurrency=1 --loglevel=info
+    deploy:
+      replicas: 3
+
+  # API Wikipedii: zapytania po kolei
+  worker-wikiapi:
+    <<: *app
+    command: celery -A ingest.celery_app worker -Q wikiapi -n wikiapi@%h --concurrency=1 --loglevel=info
+
+  worker-gdelt:
+    <<: *app
+    command: celery -A ingest.celery_app worker -Q gdelt -n gdelt@%h --concurrency=2 --loglevel=info
+    deploy:
+      replicas: 2
+
+  # kolejkuje ostatnie godziny (zadanie enqueue_recent)
+  worker-default:
+    <<: *app
+    command: celery -A ingest.celery_app worker -Q default -n default@%h --concurrency=1 --loglevel=info
+
+  beat:
+    <<: *app
+    command: celery -A ingest.celery_app beat --schedule /tmp/celerybeat-schedule --loglevel=info
+
+  flower:
+    <<: *app
+    command: celery -A ingest.celery_app flower --port=5555
+    environment:
+      BROKER_URL: redis://redis:6379/0
+      RESULT_BACKEND: redis://redis:6379/1
+      S3_ENDPOINT: storage:9000
+      FLOWER_UNAUTHENTICATED_API: "true"
+    ports:
+      - "5555:5555"
+
+  # skrypty: docker compose run --rm client python -m scripts.<nazwa>
+  client:
+    <<: *app
+    profiles: ["client"]
+    command: python -m scripts.stats
+
+volumes:
+  storage-data:
